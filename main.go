@@ -1,220 +1,209 @@
 package main
 
 import (
-	"bufio"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
-	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/compilyator/VNTU_GoLang/labs/Lab2Data/bikesharing"
+	"github.com/garti1654/city-bike-analyzer/analyzer"
+)
+
+const (
+	appName    = "city-bike-analyzer"
+	appVersion = "0.3.0"
+)
+
+const (
+	exitOK         = 0
+	exitDataError  = 1
+	exitUsageError = 2
 )
 
 func main() {
-	fmt.Println("=== ЛАБОРАТОРНА РОБОТА №2 ===")
-	fmt.Println("Варіант 12: Міський велопрокат")
-	fmt.Println("Показник: Доступні велосипеди на станції")
-	fmt.Println("Одиниця вимірювання: шт.")
-	fmt.Println("Допустимий діапазон: 0–80 шт.")
-	fmt.Println("Категорії: немає (0), мало (1–5), достатньо (6–25), багато (>25)\n")
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	reader := bufio.NewReader(os.Stdin)
-
-	// 1. Введення та перевірка кількості станцій (5-100)
-	var count int
-	for {
-		fmt.Print("Введіть кількість станцій (від 5 до 100): ")
-		input, err := reader.ReadString('\n')
-		if err != nil {
-			fmt.Println("Помилка читання. Спробуйте ще раз.")
-			continue
-		}
-		input = strings.TrimSpace(input)
-		val, err := strconv.Atoi(input)
-		if err != nil {
-			fmt.Println("Помилка: потрібно ввести ціле число!")
-			continue
-		}
-		if val < 5 || val > 100 {
-			fmt.Println("Помилка: число має бути від 5 до 100!")
-			continue
-		}
-		count = val
-		break
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printGeneralHelp(stderr)
+		return exitUsageError
 	}
 
-	// 2. Введення та перевірка назви міста
-	var city string
-	for {
-		fmt.Print("Введіть назву міста (наприклад, Vinnytsia): ")
-		input, err := reader.ReadString('\n')
-		if err != nil {
-			fmt.Println("Помилка читання.")
-			continue
+	switch args[0] {
+	case "analyze":
+		return runAnalyze(args[1:], stdout, stderr)
+	case "help", "-h", "--help":
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "Помилка: підкоманда %q не приймає додаткових аргументів\n", args[0])
+			return exitUsageError
 		}
-		city = strings.TrimSpace(input)
-		if city == "" {
-			fmt.Println("Помилка: назва міста не може бути порожньою!")
-			continue
+		printGeneralHelp(stdout)
+		return exitOK
+	case "version", "-v", "--version":
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "Помилка: підкоманда %q не приймає додаткових аргументів\n", args[0])
+			return exitUsageError
 		}
-		break
+		fmt.Fprintf(stdout, "%s v%s (Варіант 12: Міський велопрокат)\n", appName, appVersion)
+		return exitOK
+	default:
+		fmt.Fprintf(stderr, "Помилка: невідома підкоманда %q\n\n", args[0])
+		printGeneralHelp(stderr)
+		return exitUsageError
+	}
+}
+
+func runAnalyze(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		count   int
+		subject string
+		seed    int64
+	)
+
+	fs.IntVar(&count, "count", 0, "кількість станцій для аналізу (обов'язково, від 5 до 100)")
+	fs.StringVar(&subject, "subject", "", "назва міста (обов'язково, непорожня, до 100 символів)")
+	fs.Int64Var(&seed, "seed", 0, "фіксований seed для відтворюваної генерації (необов'язково)")
+
+	fs.Usage = func() {
+		printAnalyzeHelp(stderr)
 	}
 
-	// 3. Отримання даних від генератора
-	fmt.Printf("\nОтримання даних для міста %s (%d станцій)...\n", city, count)
-	values, err := bikesharing.Generate(count, city)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsageError
+	}
+
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "Помилка: зайві позиційні аргументи: %s\n", strings.Join(fs.Args(), " "))
+		return exitUsageError
+	}
+
+	provided := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		provided[f.Name] = true
+	})
+
+	if !provided["count"] {
+		fmt.Fprintln(stderr, "Помилка: обов'язковий прапорець --count не вказано")
+		return exitUsageError
+	}
+	if !provided["subject"] {
+		fmt.Fprintln(stderr, "Помилка: обов'язковий прапорець --subject не вказано")
+		return exitUsageError
+	}
+
+	if count < analyzer.MinStations || count > analyzer.MaxStations {
+		fmt.Fprintf(stderr, "Помилка: --count має бути в межах від %d до %d (отримано %d)\n",
+			analyzer.MinStations, analyzer.MaxStations, count)
+		return exitUsageError
+	}
+
+	cleanedSubject := strings.TrimSpace(subject)
+	if cleanedSubject == "" {
+		fmt.Fprintln(stderr, "Помилка: --subject не може бути порожнім або складатися лише з пробілів")
+		return exitUsageError
+	}
+	if utf8.RuneCountInString(cleanedSubject) > analyzer.MaxCityLen {
+		fmt.Fprintf(stderr, "Помилка: довжина --subject перевищує %d символів\n", analyzer.MaxCityLen)
+		return exitUsageError
+	}
+
+	var (
+		rawValues []int
+		err       error
+	)
+
+	if provided["seed"] {
+		rawValues, err = bikesharing.GenerateWithSeed(count, cleanedSubject, seed)
+	} else {
+		rawValues, err = bikesharing.Generate(count, cleanedSubject)
+	}
 	if err != nil {
-		fmt.Println("Помилка генератора:", err)
-		return
+		fmt.Fprintf(stderr, "Помилка генератора даних: %v\n", err)
+		return exitDataError
 	}
 
-	// 4. Перевірка кількості та предметного діапазону (0-80)
-	if len(values) != count {
-		fmt.Printf("Помилка: очікували %d елементів, отримали %d\n", count, len(values))
-		return
-	}
-	for i, v := range values {
-		if v < 0 || v > 80 {
-			fmt.Printf("Помилка: елемент [%d] = %d виходить за межі діапазону 0–80 шт.\n", i, v)
-			return
-		}
+	network, err := analyzer.NewStationNetwork(cleanedSubject, rawValues)
+	if err != nil {
+		fmt.Fprintf(stderr, "Помилка валідації даних: %v\n", err)
+		return exitDataError
 	}
 
-	// 5. Виведення повного зрізу з одиницею вимірювання
-	fmt.Printf("\nОтримані дані для міста %s:\n", city)
+	report := network.Analyze()
+	printReport(stdout, network, report, provided["seed"], seed)
+	return exitOK
+}
+
+func printReport(w io.Writer, network analyzer.StationNetwork, report analyzer.AnalysisReport, hasSeed bool, seed int64) {
+	fmt.Fprintln(w, "=== АНАЛІЗАТОР МІСЬКОГО ВЕЛОПРОКАТУ (Варіант 12) ===")
+	if hasSeed {
+		fmt.Fprintf(w, "Місто: %s | Станцій: %d | Seed: %d\n", report.City, report.StationCount, seed)
+	} else {
+		fmt.Fprintf(w, "Місто: %s | Станцій: %d | Режим: випадковий\n", report.City, report.StationCount)
+	}
+
+	values := network.Values()
+	fmt.Fprint(w, "Дані по станціях: ")
 	for i, v := range values {
 		if i > 0 {
-			fmt.Print(", ")
+			fmt.Fprint(w, ", ")
 		}
-		fmt.Printf("%d шт.", v)
+		fmt.Fprintf(w, "%d шт.", v)
 	}
-	fmt.Println()
+	fmt.Fprintln(w)
 
-	// 6. Статистика (Сума, Мінімум, Максимум, Середнє)
-	sum := 0
-	minVal := values[0]
-	maxVal := values[0]
+	fmt.Fprintln(w, "\n--- СТАТИСТИКА ---")
+	fmt.Fprintf(w, "Всього велосипедів: %d шт.\n", report.TotalBikes)
+	fmt.Fprintf(w, "Мінімум:           %d шт.\n", report.MinBikes)
+	fmt.Fprintf(w, "Максимум:          %d шт.\n", report.MaxBikes)
+	fmt.Fprintf(w, "Середнє:           %.2f шт.\n", report.AverageBikes)
 
-	for _, v := range values {
-		sum += v
-		if v < minVal {
-			minVal = v
-		}
-		if v > maxVal {
-			maxVal = v
-		}
+	fmt.Fprintln(w, "\n--- РОЗПОДІЛ ЗА КАТЕГОРІЯМИ ---")
+	for _, cat := range report.Categories {
+		fmt.Fprintf(w, "%-18s: %d станцій\n", cat.Name, cat.Count)
 	}
-	avgVal := float64(sum) / float64(count)
-
-	fmt.Println("\n--- СТАТИСТИКА ---")
-	fmt.Printf("Кількість станцій: %d\n", count)
-	fmt.Printf("Всього велосипедів: %d шт.\n", sum)
-	fmt.Printf("Мінімум:           %d шт.\n", minVal)
-	fmt.Printf("Максимум:          %d шт.\n", maxVal)
-	fmt.Printf("Середнє:           %.2f шт.\n", avgVal)
-
-	// 7. Категорії та їх підрахунок через map
-	categories := map[string]int{
-		"немає (0)":        0,
-		"мало (1-5)":       0,
-		"достатньо (6-25)": 0,
-		"багато (>25)":     0,
+	if report.ZeroStations > 0 {
+		fmt.Fprintf(w, "УВАГА: %d станцій зовсім без велосипедів!\n", report.ZeroStations)
 	}
 
-	for _, v := range values {
-		switch {
-		case v == 0:
-			categories["немає (0)"]++
-		case v >= 1 && v <= 5:
-			categories["мало (1-5)"]++
-		case v >= 6 && v <= 25:
-			categories["достатньо (6-25)"]++
-		default:
-			categories["багато (>25)"]++
-		}
-	}
-
-	fmt.Println("\n--- РОЗПОДІЛ ЗА КАТЕГОРІЯМИ ---")
-	catOrder := []string{"немає (0)", "мало (1-5)", "достатньо (6-25)", "багато (>25)"}
-	for _, cat := range catOrder {
-		fmt.Printf("%-18s: %d станцій\n", cat, categories[cat])
-	}
-
-	if categories["немає (0)"] > 0 {
-		fmt.Printf("УВАГА: %d станцій зовсім без велосипедів!\n", categories["немає (0)"])
-	}
-
-	// 8. Пошук повторів Способом 1 (Попарне порівняння O(n^2))
-	fmt.Println("\n--- ПОШУК ПОВТОРІВ (Спосіб 1: O(n^2)) ---")
-	type dup struct {
-		val   int
-		count int
-	}
-	var pairsRes []dup
-	visited := make([]bool, len(values))
-
-	for i := 0; i < len(values); i++ {
-		if visited[i] {
-			continue
-		}
-		c := 1
-		for j := i + 1; j < len(values); j++ {
-			if values[i] == values[j] {
-				c++
-				visited[j] = true
-			}
-		}
-		if c > 1 {
-			pairsRes = append(pairsRes, dup{val: values[i], count: c})
-		}
-	}
-
-	if len(pairsRes) == 0 {
-		fmt.Println("Повторів немає.")
+	fmt.Fprintln(w, "\n--- ПОВТОРЮВАНІ ЗНАЧЕННЯ ---")
+	if len(report.Duplicates) == 0 {
+		fmt.Fprintln(w, "Повторів немає.")
 	} else {
-		for _, d := range pairsRes {
-			fmt.Printf("Значення %d шт. зустрічається %d разів\n", d.val, d.count)
+		for _, dup := range report.Duplicates {
+			fmt.Fprintf(w, "Значення %d шт. зустрічається %d разів\n", dup.Bikes, dup.Count)
 		}
 	}
+}
 
-	// 9. Пошук повторів Способом 2 (Частотний map O(n))
-	fmt.Println("\n--- ПОШУК ПОВТОРІВ (Спосіб 2: O(n)) ---")
-	freq := make(map[int]int)
-	for _, v := range values {
-		freq[v]++
-	}
+func printGeneralHelp(w io.Writer) {
+	fmt.Fprintf(w, "%s — консольна утиліта аналізу міського велопрокату (Варіант 12)\n\n", appName)
+	fmt.Fprintln(w, "Використання:")
+	fmt.Fprintf(w, "  %s <підкоманда> [прапорці]\n\n", appName)
+	fmt.Fprintln(w, "Доступні підкоманди:")
+	fmt.Fprintln(w, "  analyze   Виконати аналіз доступності велосипедів на станціях міста")
+	fmt.Fprintln(w, "  help      Показати цю довідку")
+	fmt.Fprintln(w, "  version   Показати версію програми та варіант")
+	fmt.Fprintln(w, "\nПриклади:")
+	fmt.Fprintf(w, "  go run . -- analyze --count 20 --subject \"Вінниця\"\n")
+	fmt.Fprintf(w, "  go run . -- analyze --count 20 --subject \"Вінниця\" --seed 42\n")
+	fmt.Fprintf(w, "  go run . -- analyze -h\n")
+}
 
-	var mapRes []dup
-	seen := make(map[int]bool)
-	for _, v := range values {
-		if freq[v] > 1 && !seen[v] {
-			mapRes = append(mapRes, dup{val: v, count: freq[v]})
-			seen[v] = true
-		}
-	}
-
-	if len(mapRes) == 0 {
-		fmt.Println("Повторів немає.")
-	} else {
-		for _, d := range mapRes {
-			fmt.Printf("Значення %d шт. зустрічається %d разів\n", d.val, d.count)
-		}
-	}
-
-	// 10. Повна перевірка збігу двох способів (значення та частоти)
-	isEqual := len(pairsRes) == len(mapRes)
-	if isEqual {
-		for i := range pairsRes {
-			if pairsRes[i] != mapRes[i] {
-				isEqual = false
-				break
-			}
-		}
-	}
-
-	if isEqual {
-		fmt.Println("\n[ОК] Обидва алгоритми пошуку повторів дали ідентичний результат!")
-	} else {
-		fmt.Println("\n[ПОМИЛКА] Результати алгоритмів не збігаються!")
-	}
+func printAnalyzeHelp(w io.Writer) {
+	fmt.Fprintf(w, "Використання: %s analyze --count <N> --subject <МІСТО> [--seed <S>]\n\n", appName)
+	fmt.Fprintln(w, "Параметри:")
+	fmt.Fprintln(w, "  --count int       кількість станцій від 5 до 100 (обов'язково)")
+	fmt.Fprintln(w, "  --subject string  назва міста, 1–100 символів (обов'язково)")
+	fmt.Fprintln(w, "  --seed int        фіксований seed для відтворюваної генерації (необов'язково)")
 }
